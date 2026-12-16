@@ -5,23 +5,56 @@
  * (connect, query, charset, escaping round-trip, error handling) under
  * the PHP >= 8.1 default exception report mode.
  *
- * Run inside the application environment (Multipass), with the same
- * DB_* env vars the library consumes:
+ * OPERATOR-RUN inside the approved LOCAL environment (Multipass):
  *
- *   set -a; . /www/legacy/.env; set +a
- *   php /www/stilmark/Database/tests/integration.php
+ *   php /www/stilmark/Database/tests/integration.php --env-file /www/legacy/.env
  *
- * Safety: metadata reads and a connection-local TEMPORARY table only.
- * No production tables are read or written. Skips cleanly (exit 0)
- * when no DB env is configured.
+ * Environment is loaded in PHP via Symfony Dotenv (the same loader the
+ * library's bootstrap uses) — never by shell-sourcing .env files.
+ * Without --env-file, the harness uses the process environment only.
+ *
+ * Safety:
+ *   - REFUSES any DB_HOST outside {localhost, 127.0.0.1, ::1} — the
+ *     LOCAL development server only; this harness cannot reach a
+ *     remote/production database.
+ *   - Connection-local TEMPORARY table only; no existing tables are
+ *     read or written.
+ *   - Secrets are never printed.
+ *
+ * Outcomes (unambiguous — a SKIP is never reported as a pass):
+ *   exit 0 = ALL PASS, exit 1 = FAIL, exit 2 = SKIP/REFUSE
  */
 
 require __DIR__ . '/../vendor/autoload.php';
 
 use Stilmark\Database\Sqli;
+use Symfony\Component\Dotenv\Dotenv;
+
+// -- Args -----------------------------------------------------------
+
+$envFile = null;
+$childMode = false;
+foreach (array_slice($argv, 1) as $i => $arg) {
+    if ($arg === '--env-file' && isset($argv[$i + 2])) {
+        $envFile = $argv[$i + 2];
+    }
+    if ($arg === '--connect-fail-child') {
+        $childMode = true;
+    }
+}
+
+if ($envFile !== null && is_file($envFile)) {
+    (new Dotenv())->usePutenv(true)->load($envFile);
+}
 
 // -- Child mode: exercised by the connect-failure test below ---------
-if (($argv[1] ?? '') === '--connect-fail-child') {
+// Credentials are corrupted in-process AFTER env load — nothing is
+// sourced from the shell and no values are printed.
+if ($childMode) {
+    foreach (['DB_PASSWORD', 'DB_DATABASE'] as $k) {
+        putenv($k . '=__definitely_wrong__');
+        $_ENV[$k] = '__definitely_wrong__';
+    }
     new Sqli();          // expected to die('Database connection failed.')
     echo "UNEXPECTED-CONNECT-OK\n";
     exit(0);
@@ -41,9 +74,14 @@ function contains($haystack, $needle, $label)
     ok(strpos((string)$haystack, $needle) !== false, $label);
 }
 
-if (!getenv('DB_HOST') && !($_ENV['DB_HOST'] ?? null)) {
-    echo "SKIP  no DB_* environment configured — run inside the app environment\n";
-    exit(0);
+$host = getenv('DB_HOST') ?: ($_ENV['DB_HOST'] ?? '');
+if ($host === '') {
+    echo "SKIP  no DB_* environment configured — pass --env-file or set env\n";
+    exit(2);
+}
+if (!in_array($host, ['localhost', '127.0.0.1', '::1'], true)) {
+    echo "REFUSE DB_HOST is not a LOCAL host — this harness is restricted to the local development database\n";
+    exit(2);
 }
 
 echo "== Connect & charset ==\n";
@@ -77,15 +115,18 @@ ok($r === null, 'failed list() returns null');
 $err = $sqli->lastError();
 ok($err !== null, 'lastError() populated');
 contains($err, '1146', 'lastError() carries errno');
-ok(strpos($err, 'dba__missing_table_xyz__') === false, 'lastError() redacts quoted literals');
+ok(strpos($err, 'dba__missing_table_xyz__') === false, 'lastError() carries no literals');
 
 ok($sqli->value('SELECT 2 AS two') == 2, 'subsequent query succeeds');
 ok($sqli->lastError() === null, 'lastError() cleared on success');
 
 echo "\n== Connect failure (child process) ==\n";
 
-$env = 'DB_PASSWORD=__definitely_wrong__ DB_DATABASE=__definitely_wrong__';
-$cmd = $env . ' ' . PHP_BINARY . ' ' . escapeshellarg(__FILE__) . ' --connect-fail-child 2>&1';
+$cmd = PHP_BINARY . ' ' . escapeshellarg(__FILE__);
+if ($envFile !== null) {
+    $cmd .= ' --env-file ' . escapeshellarg($envFile);
+}
+$cmd .= ' --connect-fail-child 2>&1';
 exec($cmd, $out, $code);
 $out = implode("\n", $out);
 contains($out, 'Database connection failed.', 'generic connect-failure message');
@@ -93,5 +134,9 @@ ok(strpos($out, 'Access denied') === false, 'connect failure leaks no server det
 ok(strpos($out, 'UNEXPECTED-CONNECT-OK') === false, 'bad credentials did not connect');
 
 echo "\n==========================================\n";
-echo "$pass passed, $fail failed\n";
+if ($fail === 0) {
+    echo "ALL PASS ($pass assertions)\n";
+} else {
+    echo "$pass passed, $fail failed\n";
+}
 exit($fail ? 1 : 0);

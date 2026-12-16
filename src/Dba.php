@@ -25,14 +25,14 @@ class Dba
     private const MAGIC_VALUES = ['NOW()', 'CURDATE()', 'INCREMENT()', 'DECREMENT()'];
 
     /**
-     * JSON_ARRAY() constructor permitted as an unquoted json_contains
-     * value, restricted to literal arguments (numbers, quoted strings,
-     * commas) — the only shape observed in consumers. No parentheses,
-     * unquoted identifiers, operators or subqueries can reach the SQL
-     * string. Other JSON constructors must use Dba::expr().
+     * JSON_ARRAY(<integer>) is the only implicitly trusted json_contains
+     * value — the exact observed consumer shape (get-agreements.php
+     * emits JSON_ARRAY(<cast int>)). Lists, quoted strings, decimals,
+     * signed integers and every other JSON constructor are escaped as
+     * ordinary values; trusted expressions use Dba::expr().
      */
     private const JSON_EXPRESSION_PATTERN =
-        '/^JSON_ARRAY\((?:[\d\s.,]|\'(?:[^\'\\\\]|\\\\.)*\'|"(?:[^"\\\\]|\\\\.)*")*\)$/i';
+        '/^JSON_ARRAY\(\s*\d+\s*\)$/i';
 
     protected $sqli;
     private ?string $table, $tableAlias, $tableName;

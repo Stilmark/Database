@@ -7,6 +7,8 @@ class Sqli
     private array $result;
     private object $mysqli;
     private ?string $error = null;
+    private bool $usable = false;
+    private ?string $unusableReason = null;
     public bool $debug;
 
     function __construct(?object $mysqli = null)
@@ -18,6 +20,7 @@ class Sqli
         // be injected. Consumer usage (new Sqli()) is unaffected.
         if ($mysqli !== null) {
             $this->mysqli = $mysqli;
+            $this->initCharset();
             return;
         }
 
@@ -50,13 +53,35 @@ class Sqli
             $this->failConnection($this->mysqli->connect_errno);
         }
 
-        try {
-            $this->mysqli->set_charset(($_ENV['DB_CHARSET'] ?? getenv('DB_CHARSET')) ?: 'utf8mb4');
-        } catch (\mysqli_sql_exception $e) {
-            $this->error = self::describeError($e->getCode(), $e->getMessage());
-            $this->logFailure('set_charset', $e->getCode());
-        }
+        $this->initCharset();
 	}
+
+    // Charset establishment is mandatory: escaping is only reliable
+    // once the connection charset is known (CR-06). On failure the
+    // object exists but stays unusable — query() returns false and
+    // val() throws rather than emit mis-escaped values.
+    private function initCharset()
+    {
+        $charset = ($_ENV['DB_CHARSET'] ?? getenv('DB_CHARSET')) ?: 'utf8mb4';
+
+        try {
+            $ok = $this->mysqli->set_charset($charset);
+        } catch (\mysqli_sql_exception|\Error $e) {
+            $this->error = $this->unusableReason = self::describeThrowable($e);
+            $this->logFailure('set_charset', (int)$e->getCode());
+            return;
+        }
+
+        if ($ok !== true) {
+            $errno = 0;
+            try { $errno = (int)$this->mysqli->errno; } catch (\Throwable $t) {}
+            $this->error = $this->unusableReason = self::describeError($errno);
+            $this->logFailure('set_charset', $errno);
+            return;
+        }
+
+        $this->usable = true;
+    }
 
     private function failConnection($errno)
     {
@@ -64,12 +89,20 @@ class Sqli
         die('Database connection failed.');
     }
 
-    // Redact quoted literals — mysqli error messages embed SQL
-    // fragments and rejected values inside single quotes.
-    private static function describeError($errno, $message): string
+    // Structured, sanitized error details. Server error text is never
+    // returned or logged: mysqli messages embed SQL fragments, rejected
+    // values and connection details inside quotes. PHP \Error messages
+    // are fixed engine strings with no user data.
+    private static function describeError($errno): string
     {
-        $message = preg_replace("/'(?:[^'\\\\]|\\\\.)*'/", "'[redacted]'", (string)$message);
-        return 'mysqli error ' . (int)$errno . ': ' . $message;
+        return 'mysqli error ' . (int)$errno;
+    }
+
+    private static function describeThrowable(\Throwable $e): string
+    {
+        return ($e instanceof \Error)
+            ? 'mysqli runtime error: ' . $e->getMessage()
+            : self::describeError($e->getCode());
     }
 
     private function logFailure(string $operation, $errno): void
@@ -117,19 +150,27 @@ class Sqli
         // latest call, not a stale failure (CR-04).
         $this->error = null;
 
+        if (!$this->usable) {
+            $this->error = 'connection unusable — ' . ($this->unusableReason ?? 'mysqli error 0');
+            $this->logFailure('query', 0);
+            return false;
+        }
+
         // mysqli_sql_exception covers server/query failures; \Error
         // covers calls on an uninitialized/closed mysqli object.
         try {
             $result = $this->mysqli->query($sql);
         } catch (\mysqli_sql_exception|\Error $e) {
-            $this->error = self::describeError($e->getCode(), $e->getMessage());
-            $this->logFailure('query', $e->getCode());
+            $this->error = self::describeThrowable($e);
+            $this->logFailure('query', (int)$e->getCode());
             return false;
         }
 
         if ($result === false) {
-            $this->error = self::describeError($this->mysqli->errno, $this->mysqli->error);
-            $this->logFailure('query', $this->mysqli->errno);
+            $errno = 0;
+            try { $errno = (int)$this->mysqli->errno; } catch (\Throwable $t) {}
+            $this->error = self::describeError($errno);
+            $this->logFailure('query', $errno);
         }
 
         return $result;
@@ -260,12 +301,31 @@ class Sqli
 
         // Quote if not a number or a numeric string
         if ($isString || !$this->isDecimalNumber($value)) {
+            // Fail closed (CR-05): a value that cannot be escaped must
+            // never reach SQL — not as '', not partially escaped. The
+            // RuntimeException aborts assembly before query() runs.
+            if (!$this->usable) {
+                throw new \RuntimeException(
+                    'Stilmark\\Database\\Sqli::val() — connection unusable; value not emitted'
+                );
+            }
             try {
                 $escaped = $this->mysqli->real_escape_string($value ?? '');
             } catch (\mysqli_sql_exception|\Error $e) {
-                $this->error = self::describeError($e->getCode(), $e->getMessage());
-                $this->logFailure('real_escape_string', $e->getCode());
-                $escaped = '';
+                $this->error = self::describeThrowable($e);
+                $this->logFailure('real_escape_string', (int)$e->getCode());
+                throw new \RuntimeException(
+                    'Stilmark\\Database\\Sqli::val() — escaping failed; value not emitted', 0, $e
+                );
+            }
+            if ($escaped === false) {
+                $errno = 0;
+                try { $errno = (int)$this->mysqli->errno; } catch (\Throwable $t) {}
+                $this->error = self::describeError($errno);
+                $this->logFailure('real_escape_string', $errno);
+                throw new \RuntimeException(
+                    'Stilmark\\Database\\Sqli::val() — escaping failed; value not emitted'
+                );
             }
             $value = "'" . $escaped . "'";
         }

@@ -56,6 +56,18 @@ function rejects(callable $fn, $label)
     }
 }
 
+function rejectsRt(callable $fn, $label)
+{
+    try {
+        $fn();
+        ok(false, $label . ' — no exception thrown');
+    } catch (\RuntimeException $e) {
+        ok(true, $label);
+    } catch (\Throwable $e) {
+        ok(false, $label . ' — unexpected ' . get_class($e) . ': ' . $e->getMessage());
+    }
+}
+
 function q(Dba $dba): string
 {
     return preg_replace('/\s+/', ' ', $dba->makeSelectQuery());
@@ -323,10 +335,22 @@ $sql = q(Dba::instance()->table('t')->where(['x' => 'now()']));
 contains($sql, 't.x = now()', 'now() still raw (BC)');
 
 $sql = q(Dba::instance()->table('x')->whereJsonContains('m', 'JSON_ARRAY(1, 2, 3)'));
-contains($sql, 'JSON_CONTAINS(x.m, JSON_ARRAY(1, 2, 3))', 'JSON_ARRAY numeric list raw');
+contains($sql, "JSON_CONTAINS(x.m, 'JSON_ARRAY(1, 2, 3)')", 'JSON_ARRAY list escaped (CR-08)');
 
 $sql = q(Dba::instance()->table('x')->whereJsonContains('m', "JSON_ARRAY('a', 'b')"));
-contains($sql, "JSON_CONTAINS(x.m, JSON_ARRAY('a', 'b'))", 'JSON_ARRAY string list raw');
+contains($sql, "JSON_CONTAINS(x.m, 'JSON_ARRAY(", 'JSON_ARRAY string list escaped (CR-08)');
+
+$sql = q(Dba::instance()->table('x')->whereJsonContains('m', 'JSON_ARRAY(-1)'));
+contains($sql, "JSON_CONTAINS(x.m, 'JSON_ARRAY(-1)')", 'JSON_ARRAY negative escaped (CR-08)');
+
+$sql = q(Dba::instance()->table('x')->whereJsonContains('m', 'JSON_ARRAY(1.5)'));
+contains($sql, "JSON_CONTAINS(x.m, 'JSON_ARRAY(1.5)')", 'JSON_ARRAY decimal escaped (CR-08)');
+
+$sql = q(Dba::instance()->table('x')->whereJsonContains('m', 'JSON_ARRAY( 42 )'));
+contains($sql, 'JSON_CONTAINS(x.m, JSON_ARRAY( 42 ))', 'JSON_ARRAY padded integer raw');
+
+$sql = q(Dba::instance()->table('x')->whereJsonContains('m', 'json_array(7)'));
+contains($sql, 'JSON_CONTAINS(x.m, json_array(7))', 'json_array lowercase raw');
 
 $sql = q(Dba::instance()->table('x')->whereJsonContains('m', 'JSON_ARRAY(1+1)'));
 contains($sql, "JSON_CONTAINS(x.m, 'JSON_ARRAY(1+1)')", 'JSON_ARRAY arithmetic escaped');
@@ -386,9 +410,40 @@ ok(strpos($log, '__definitely_missing__') === false, 'error_log contains no mess
 contains($log, 'errno 1146', 'error_log records errno');
 
 $fakeMysqli->failEscape = true;
-ok($sqli->val("a'b") === "''", 'escape failure yields empty literal (legacy)');
+$queriesBefore = count($fakeMysqli->queries);
+rejectsRt(fn() => $sqli->val("a'b"), 'escape failure throws — no substituted value (CR-05)');
+ok(count($fakeMysqli->queries) === $queriesBefore, 'no query after escape failure (CR-05)');
+ok($sqli->lastError() !== null, 'lastError() records escape failure');
 $fakeMysqli->failEscape = false;
 ok($sqli->val("a'b") === "'a\\'b'", 'val() escapes quote');
+
+echo "\n== 12b. CR-05/CR-06 — fail-closed paths ==\n";
+
+$db->failVal = true;
+$db->queries = [];
+rejectsRt(fn() => Dba::instance()->table('users')->where(['name' => 'x'])->makeSelectQuery(), 'Dba escape failure propagates (CR-05)');
+ok(count($db->queries) === 0, 'no SQL emitted when escaping fails (CR-05)');
+$db->failVal = false;
+
+$f2 = new FakeMysqli();
+$f2->failCharsetThrow = true;
+$sqli2 = new Sqli($f2);
+ok($sqli2->lastError() !== null, 'charset exception recorded (CR-06)');
+rejectsRt(fn() => $sqli2->val('x'), 'unusable: val() throws (CR-06)');
+ok($sqli2->list('SELECT 1') === null, 'unusable: list() returns null (CR-06)');
+ok(count($f2->queries) === 0, 'unusable: no query executes (CR-06)');
+
+$f3 = new FakeMysqli();
+$f3->failCharsetFalse = true;
+$sqli3 = new Sqli($f3);
+ok($sqli3->list('SELECT 1') === null, 'charset-false: list() null (CR-06)');
+ok(count($f3->queries) === 0, 'charset-false: no query executes (CR-06)');
+contains($sqli3->lastError(), '1115', 'charset-false: lastError errno (CR-06)');
+
+$f4 = new FakeMysqli();
+$sqli4 = new Sqli($f4);
+ok($f4->charsetSet === 'utf8mb4', 'charset defaults to utf8mb4');
+ok($sqli4->list('SELECT 1') === [['one' => 1]], 'healthy connection usable');
 
 $fakeMysqli->throwOnProps = true;
 ok($sqli->insert_id() === null, 'insert_id on dead connection -> null');

@@ -15,6 +15,7 @@ use Stilmark\Database\Expr;
 class FakeSqli
 {
     public bool $debug = false;
+    public bool $failVal = false;
     public array $queries = [];
     public $rowResult = [];
     public $listResult = [];
@@ -37,6 +38,10 @@ class FakeSqli
 
     public function val($value, $isString = false)
     {
+        if ($this->failVal) {
+            // Mirrors Sqli::val() fail-closed behaviour (CR-05)
+            throw new \RuntimeException('FakeSqli::val() — escaping failed; value not emitted');
+        }
         if ($value instanceof Expr) {
             return (string) $value;
         }

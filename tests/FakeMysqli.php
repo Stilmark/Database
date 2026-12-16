@@ -42,6 +42,9 @@ class FakeMysqli
     public bool $failQuery = false;
     public bool $failQueryError = false;
     public bool $failEscape = false;
+    public bool $failCharsetThrow = false;
+    public bool $failCharsetFalse = false;
+    public ?string $charsetSet = null;
     public bool $throwOnProps = false;
     public array $resultRows = [['one' => 1]];
     public array $queries = [];
@@ -99,6 +102,14 @@ class FakeMysqli
 
     public function set_charset($charset)
     {
+        $this->charsetSet = $charset;
+        if ($this->failCharsetThrow) {
+            throw new \mysqli_sql_exception("Unknown character set: 'utf8mb9'", 1115);
+        }
+        if ($this->failCharsetFalse) {
+            $this->errno = 1115;
+            return false;
+        }
         return true;
     }
 
