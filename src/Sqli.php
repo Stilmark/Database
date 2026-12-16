@@ -9,10 +9,17 @@ class Sqli
     private ?string $error = null;
     public bool $debug;
 
-    function __construct()
+    function __construct(?object $mysqli = null)
 	{
         $this->debug = false;
         $this->result = [];
+
+        // Test seam: an already-connected mysqli(-compatible) object may
+        // be injected. Consumer usage (new Sqli()) is unaffected.
+        if ($mysqli !== null) {
+            $this->mysqli = $mysqli;
+            return;
+        }
 
         $host = $_ENV['DB_HOST'] ?? getenv('DB_HOST') ?: 'localhost';
         $user = $_ENV['DB_USERNAME'] ?? getenv('DB_USERNAME') ?: '';
@@ -21,21 +28,54 @@ class Sqli
 
         $this->mysqli = mysqli_init();
 
+        if ($this->mysqli === false) {
+            $this->failConnection(0);
+        }
+
         $flags = 0;
         if (filter_var($_ENV['DB_SSL'] ?? getenv('DB_SSL'), FILTER_VALIDATE_BOOLEAN)) {
             $this->mysqli->ssl_set(null, null, null, null, null);
             $flags = MYSQLI_CLIENT_SSL;
         }
 
-        $this->mysqli->real_connect($host, $user, $pass, $name, null, null, $flags);
-
-        if ($this->mysqli->connect_error) {
-            error_log('Stilmark\Database connection failed: ' . $this->mysqli->connect_error);
-            die('Database connection failed.');
+        // PHP >= 8.1 default mysqli report mode throws
+        // mysqli_sql_exception on failure; older modes return false.
+        try {
+            $connected = $this->mysqli->real_connect($host, $user, $pass, $name, null, null, $flags);
+        } catch (\mysqli_sql_exception $e) {
+            $this->failConnection($e->getCode());
         }
 
-        $this->mysqli->set_charset(($_ENV['DB_CHARSET'] ?? getenv('DB_CHARSET')) ?: 'utf8mb4');
+        if (!$connected || $this->mysqli->connect_errno) {
+            $this->failConnection($this->mysqli->connect_errno);
+        }
+
+        try {
+            $this->mysqli->set_charset(($_ENV['DB_CHARSET'] ?? getenv('DB_CHARSET')) ?: 'utf8mb4');
+        } catch (\mysqli_sql_exception $e) {
+            $this->error = self::describeError($e->getCode(), $e->getMessage());
+            $this->logFailure('set_charset', $e->getCode());
+        }
 	}
+
+    private function failConnection($errno)
+    {
+        error_log('Stilmark\Database connection failed (errno ' . (int)$errno . ')');
+        die('Database connection failed.');
+    }
+
+    // Redact quoted literals — mysqli error messages embed SQL
+    // fragments and rejected values inside single quotes.
+    private static function describeError($errno, $message): string
+    {
+        $message = preg_replace("/'(?:[^'\\\\]|\\\\.)*'/", "'[redacted]'", (string)$message);
+        return 'mysqli error ' . (int)$errno . ': ' . $message;
+    }
+
+    private function logFailure(string $operation, $errno): void
+    {
+        error_log('Stilmark\Database ' . $operation . ' failed (errno ' . (int)$errno . ')');
+    }
 
     public function __call($method, $args){
 
@@ -73,11 +113,23 @@ class Sqli
 
     private function query($sql)
     {
-        $result = $this->mysqli->query($sql);
+        // Every operation starts clean so lastError() reflects the
+        // latest call, not a stale failure (CR-04).
+        $this->error = null;
+
+        // mysqli_sql_exception covers server/query failures; \Error
+        // covers calls on an uninitialized/closed mysqli object.
+        try {
+            $result = $this->mysqli->query($sql);
+        } catch (\mysqli_sql_exception|\Error $e) {
+            $this->error = self::describeError($e->getCode(), $e->getMessage());
+            $this->logFailure('query', $e->getCode());
+            return false;
+        }
 
         if ($result === false) {
-            $this->error = $this->mysqli->error;
-            error_log('Stilmark\Database query failed: ' . $this->mysqli->error);
+            $this->error = self::describeError($this->mysqli->errno, $this->mysqli->error);
+            $this->logFailure('query', $this->mysqli->errno);
         }
 
         return $result;
@@ -175,12 +227,20 @@ class Sqli
 
     function insert_id()
     {
-        return $this->mysqli->insert_id;
+        try {
+            return $this->mysqli->insert_id;
+        } catch (\Throwable $e) {
+            return null;
+        }
     }
 
     function affected_rows()
     {
-        return $this->mysqli->affected_rows;
+        try {
+            return $this->mysqli->affected_rows;
+        } catch (\Throwable $e) {
+            return null;
+        }
     }
 
     function implodeVal($array, $isString = false)
@@ -200,7 +260,14 @@ class Sqli
 
         // Quote if not a number or a numeric string
         if ($isString || !$this->isDecimalNumber($value)) {
-            $value = "'" .$this->mysqli->real_escape_string($value ?? ''). "'";
+            try {
+                $escaped = $this->mysqli->real_escape_string($value ?? '');
+            } catch (\mysqli_sql_exception|\Error $e) {
+                $this->error = self::describeError($e->getCode(), $e->getMessage());
+                $this->logFailure('real_escape_string', $e->getCode());
+                $escaped = '';
+            }
+            $value = "'" . $escaped . "'";
         }
 
         return $value;
@@ -218,12 +285,19 @@ class Sqli
 
     function info()
     {
-        return $this->mysqli->info;
+        try {
+            return $this->mysqli->info;
+        } catch (\Throwable $e) {
+            return null;
+        }
     }
 
     function close()
     {
-        $this->mysqli->close();
+        try {
+            $this->mysqli->close();
+        } catch (\Throwable $e) {
+        }
     }
 
     // Aliases

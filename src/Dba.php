@@ -8,19 +8,13 @@ class Dba
 {
     /**
      * Zero-argument, read-only SQL functions that remain permitted as
-     * unquoted string values for backwards compatibility. Anything
-     * else shaped like an expression must be passed explicitly via
-     * Dba::expr() or it is escaped as a plain string.
+     * unquoted string values for backwards compatibility — minimised
+     * to the functions actually used by consumers (NOW(), CURDATE()).
+     * Anything else shaped like an expression must be passed
+     * explicitly via Dba::expr() or it is escaped as a plain string.
      */
     private const SAFE_FUNCTIONS = [
-        'NOW()', 'CURDATE()', 'CURTIME()', 'SYSDATE()',
-        'UTC_DATE()', 'UTC_TIME()', 'UTC_TIMESTAMP()',
-        'CURRENT_DATE()', 'CURRENT_TIME()', 'CURRENT_TIMESTAMP()',
-        'LOCALTIME()', 'LOCALTIMESTAMP()',
-        'CURRENT_USER()', 'SESSION_USER()', 'SYSTEM_USER()', 'USER()',
-        'CURRENT_ROLE()', 'DATABASE()', 'SCHEMA()', 'VERSION()',
-        'CONNECTION_ID()', 'LAST_INSERT_ID()', 'ROW_COUNT()',
-        'FOUND_ROWS()', 'UUID()'
+        'NOW()', 'CURDATE()'
     ];
 
     /**
@@ -31,13 +25,14 @@ class Dba
     private const MAGIC_VALUES = ['NOW()', 'CURDATE()', 'INCREMENT()', 'DECREMENT()'];
 
     /**
-     * JSON_* constructors permitted as unquoted json_contains values,
-     * restricted to literal arguments (numbers, quoted strings,
-     * punctuation) — no parentheses, unquoted identifiers, operators
-     * or subqueries can reach the SQL string.
+     * JSON_ARRAY() constructor permitted as an unquoted json_contains
+     * value, restricted to literal arguments (numbers, quoted strings,
+     * commas) — the only shape observed in consumers. No parentheses,
+     * unquoted identifiers, operators or subqueries can reach the SQL
+     * string. Other JSON constructors must use Dba::expr().
      */
     private const JSON_EXPRESSION_PATTERN =
-        '/^JSON_(?:ARRAY|OBJECT|QUOTE|EXTRACT|UNQUOTE|VALID)\(\s*(?:[\d\s.,+\-*\/%]|\'(?:[^\'\\\\]|\\\\.)*\'|"(?:[^"\\\\]|\\\\.)*")*\)$/i';
+        '/^JSON_ARRAY\((?:[\d\s.,]|\'(?:[^\'\\\\]|\\\\.)*\'|"(?:[^"\\\\]|\\\\.)*")*\)$/i';
 
     protected $sqli;
     private ?string $table, $tableAlias, $tableName;
@@ -487,12 +482,15 @@ class Dba
 
                 if (!is_array($value)) {
 
-                    if (in_array($operator, $this->operators)) {
-                        if (!is_null($value) && !$this->isTrustedExpression($value)) {
-                            $value = $this->sqli->val($value);
-                        }
-                    } else {
+                    // Unsupported operators fall back to '=' — the value
+                    // is escaped regardless so the fallback cannot bypass
+                    // escaping (CR-01).
+                    if (!in_array($operator, $this->operators)) {
                         $operator = '=';
+                    }
+
+                    if (!is_null($value) && !$this->isTrustedExpression($value)) {
+                        $value = $this->sqli->val($value);
                     }
 
                     if (is_null($value)) {

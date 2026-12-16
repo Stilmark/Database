@@ -11,11 +11,14 @@
 
 require __DIR__ . '/../vendor/autoload.php';
 require __DIR__ . '/FakeSqli.php';
+require __DIR__ . '/FakeMysqli.php';
 
 use Stilmark\Database\Dba;
 use Stilmark\Database\Dbi;
 use Stilmark\Database\Expr;
+use Stilmark\Database\Sqli;
 use Stilmark\Database\Tests\FakeSqli;
+use Stilmark\Database\Tests\FakeMysqli;
 
 $GLOBALS['Sqli'] = new FakeSqli();
 $db = $GLOBALS['Sqli'];
@@ -284,6 +287,115 @@ rejects(fn() => Dba::instance()->table('contracts')->values(['id`=(SELECT passwo
 
 $sql = Dba::instance()->table('contracts')->values(['contractId' => 9, 'status' => 'active'])->getValues();
 contains($sql, "SET contractId=9, status='active'", 'valid-identifier keys still pass (consumer whitelist scope)');
+
+echo "\n== 10. CR-01 — unsupported operator fallback escapes value ==\n";
+
+$sql = q(Dba::instance()->table('users')->where(['id : REGEXP' => '1 OR 1=1']));
+contains($sql, "users.id = '1 OR 1=1'", 'unknown colon operator falls back + escapes');
+
+$sql = q(Dba::instance()->table('users')->where(['age BOGUS' => "a' OR '1'='1"]));
+contains($sql, "users.age = 'a\' OR \'1\'=\'1'", 'unknown space operator falls back + escapes');
+
+$sql = q(Dba::instance()->table('users')->where(['x : BETWEEN' => '1 AND 2']));
+contains($sql, "users.x = '1 AND 2'", 'BETWEEN unsupported -> escaped literal');
+
+$sql = q(Dba::instance()->table('users')->where(['y <=>' => 'null OR 1=1']));
+contains($sql, "users.y = 'null OR 1=1'", 'near-miss operator escaped');
+
+$sql = q(Dba::instance()->table('users')->where(['status : !=' => 'active']));
+contains($sql, "users.status != 'active'", 'valid colon operator still honoured');
+
+$sql = q(Dba::instance()->table('users')->where(['flag IS NOT' => null]));
+contains($sql, 'users.flag IS NOT null', 'IS NOT + null preserved');
+
+echo "\n== 11. CR-03 — minimised implicit allowlists ==\n";
+
+$sql = q(Dba::instance()->table('t')->where(['x' => 'VERSION()']));
+contains($sql, "t.x = 'VERSION()'", 'VERSION() now escaped — expr() required');
+
+$sql = q(Dba::instance()->table('t')->where(['x' => 'SYSDATE()']));
+contains($sql, "t.x = 'SYSDATE()'", 'SYSDATE() escaped');
+
+$sql = q(Dba::instance()->table('t')->where(['x' => 'UTC_TIMESTAMP()']));
+contains($sql, "t.x = 'UTC_TIMESTAMP()'", 'UTC_TIMESTAMP() escaped');
+
+$sql = q(Dba::instance()->table('t')->where(['x' => 'now()']));
+contains($sql, 't.x = now()', 'now() still raw (BC)');
+
+$sql = q(Dba::instance()->table('x')->whereJsonContains('m', 'JSON_ARRAY(1, 2, 3)'));
+contains($sql, 'JSON_CONTAINS(x.m, JSON_ARRAY(1, 2, 3))', 'JSON_ARRAY numeric list raw');
+
+$sql = q(Dba::instance()->table('x')->whereJsonContains('m', "JSON_ARRAY('a', 'b')"));
+contains($sql, "JSON_CONTAINS(x.m, JSON_ARRAY('a', 'b'))", 'JSON_ARRAY string list raw');
+
+$sql = q(Dba::instance()->table('x')->whereJsonContains('m', 'JSON_ARRAY(1+1)'));
+contains($sql, "JSON_CONTAINS(x.m, 'JSON_ARRAY(1+1)')", 'JSON_ARRAY arithmetic escaped');
+
+$sql = q(Dba::instance()->table('x')->whereJsonContains('m', 'JSON_OBJECT("a",1)'));
+contains($sql, 'JSON_CONTAINS(x.m, \'JSON_OBJECT', 'JSON_OBJECT escaped — expr() required');
+
+$sql = q(Dba::instance()->table('x')->whereJsonContains('m', 'JSON_QUOTE("a")'));
+contains($sql, 'JSON_CONTAINS(x.m, \'JSON_QUOTE', 'JSON_QUOTE escaped — expr() required');
+
+echo "\n== 12. CR-02/CR-04 — mysqli strict-mode handling & logging ==\n";
+
+$fakeMysqli = new FakeMysqli();
+$sqli = new Sqli($fakeMysqli);
+
+$fakeMysqli->failQuery = true;
+$threw = false;
+try {
+    $result = $sqli->list('SELECT * FROM t');
+} catch (\mysqli_sql_exception $e) {
+    $threw = true;
+}
+ok(!$threw, 'query exception does not propagate (legacy contract)');
+ok($result === null, 'failed list() returns null');
+ok($sqli->lastError() !== null, 'lastError() set after failure');
+contains($sqli->lastError(), '1146', 'lastError() carries errno');
+ok(strpos($sqli->lastError(), '__definitely_missing__') === false, 'lastError() redacts quoted literals');
+
+$fakeMysqli->failQuery = false;
+$rows = $sqli->list('SELECT * FROM t');
+ok($rows === [['one' => 1]], 'successful list() returns rows');
+ok($sqli->lastError() === null, 'lastError() cleared on success');
+
+$fakeMysqli->failQueryError = true;
+$threw = false;
+try {
+    $result = $sqli->list('SELECT 1');
+} catch (\Error $e) {
+    $threw = true;
+}
+ok(!$threw, '\\Error on dead connection does not propagate');
+ok($sqli->lastError() !== null, 'lastError() set after \\Error');
+$fakeMysqli->failQueryError = false;
+
+$logFile = tempnam(sys_get_temp_dir(), 'sqli_err_');
+$prevLog = ini_get('error_log');
+ini_set('error_log', $logFile);
+$fakeMysqli->failQuery = true;
+$sqli->list("DELETE FROM users WHERE email = 'victim@example.com'");
+$fakeMysqli->failQuery = false;
+ini_set('error_log', $prevLog);
+$log = (string)file_get_contents($logFile);
+@unlink($logFile);
+ok(strpos($log, 'victim@example.com') === false, 'error_log contains no query values');
+ok(strpos($log, 'DELETE FROM') === false, 'error_log contains no SQL');
+ok(strpos($log, '__definitely_missing__') === false, 'error_log contains no message literals');
+contains($log, 'errno 1146', 'error_log records errno');
+
+$fakeMysqli->failEscape = true;
+ok($sqli->val("a'b") === "''", 'escape failure yields empty literal (legacy)');
+$fakeMysqli->failEscape = false;
+ok($sqli->val("a'b") === "'a\\'b'", 'val() escapes quote');
+
+$fakeMysqli->throwOnProps = true;
+ok($sqli->insert_id() === null, 'insert_id on dead connection -> null');
+ok($sqli->affected_rows() === null, 'affected_rows on dead connection -> null');
+$fakeMysqli->throwOnProps = false;
+ok($sqli->insert_id() === 7, 'insert_id live');
+ok($sqli->affected_rows() === 3, 'affected_rows live');
 
 echo "\n==========================================\n";
 echo "$pass passed, $fail failed\n";
