@@ -6,6 +6,39 @@ use Stilmark\Database\Sqli;
 
 class Dba
 {
+    /**
+     * Zero-argument, read-only SQL functions that remain permitted as
+     * unquoted string values for backwards compatibility. Anything
+     * else shaped like an expression must be passed explicitly via
+     * Dba::expr() or it is escaped as a plain string.
+     */
+    private const SAFE_FUNCTIONS = [
+        'NOW()', 'CURDATE()', 'CURTIME()', 'SYSDATE()',
+        'UTC_DATE()', 'UTC_TIME()', 'UTC_TIMESTAMP()',
+        'CURRENT_DATE()', 'CURRENT_TIME()', 'CURRENT_TIMESTAMP()',
+        'LOCALTIME()', 'LOCALTIMESTAMP()',
+        'CURRENT_USER()', 'SESSION_USER()', 'SYSTEM_USER()', 'USER()',
+        'CURRENT_ROLE()', 'DATABASE()', 'SCHEMA()', 'VERSION()',
+        'CONNECTION_ID()', 'LAST_INSERT_ID()', 'ROW_COUNT()',
+        'FOUND_ROWS()', 'UUID()'
+    ];
+
+    /**
+     * Magic write-path values kept for backwards compatibility.
+     * INCREMENT()/DECREMENT() expand to column arithmetic on the
+     * (now identifier-validated) column name.
+     */
+    private const MAGIC_VALUES = ['NOW()', 'CURDATE()', 'INCREMENT()', 'DECREMENT()'];
+
+    /**
+     * JSON_* constructors permitted as unquoted json_contains values,
+     * restricted to literal arguments (numbers, quoted strings,
+     * punctuation) — no parentheses, unquoted identifiers, operators
+     * or subqueries can reach the SQL string.
+     */
+    private const JSON_EXPRESSION_PATTERN =
+        '/^JSON_(?:ARRAY|OBJECT|QUOTE|EXTRACT|UNQUOTE|VALID)\(\s*(?:[\d\s.,+\-*\/%]|\'(?:[^\'\\\\]|\\\\.)*\'|"(?:[^"\\\\]|\\\\.)*")*\)$/i';
+
     protected $sqli;
     private ?string $table, $tableAlias, $tableName;
     private int $limit, $offset;
@@ -55,13 +88,74 @@ class Dba
      * Setters
      */
 
+    /**
+     * Wrap a trusted raw SQL expression for use as a condition or
+     * write value. Never wrap request-controlled data.
+     */
+    public static function expr(string $sql): Expr
+    {
+        return new Expr($sql);
+    }
+
+    private function isTrustedExpression($value): bool
+    {
+        if ($value instanceof Expr) {
+            return true;
+        }
+        return is_string($value)
+            && in_array(strtoupper($value), self::SAFE_FUNCTIONS, true);
+    }
+
+    private function isJsonExpression($value): bool
+    {
+        return is_string($value) && preg_match(self::JSON_EXPRESSION_PATTERN, $value) === 1;
+    }
+
+    private static function isIdentifier($name): bool
+    {
+        return is_string($name) && preg_match(
+            '/^([A-Za-z_][A-Za-z0-9_$]*|`[^`\x00-\x1f]+`)(\.([A-Za-z_][A-Za-z0-9_$]*|`[^`\x00-\x1f]+`))*$/',
+            $name
+        ) === 1;
+    }
+
+    private static function isJsonColumn($name): bool
+    {
+        if (self::isIdentifier($name)) {
+            return true;
+        }
+        return is_string($name) && preg_match(
+            '/^([A-Za-z_][A-Za-z0-9_$]*|`[^`\x00-\x1f]+`)(\.([A-Za-z_][A-Za-z0-9_$]*|`[^`\x00-\x1f]+`))?\s*(->>|->)\s*(\'[^\']*\'|"[^"]*")$/',
+            $name
+        ) === 1;
+    }
+
+    private function requireIdentifier($name, string $context = 'identifier')
+    {
+        if (!self::isIdentifier($name)) {
+            throw new \InvalidArgumentException('Invalid '.$context.' rejected by Stilmark\\Database identifier validation');
+        }
+        return $name;
+    }
+
+    private function requireJsonColumn($name)
+    {
+        if (!self::isJsonColumn($name)) {
+            throw new \InvalidArgumentException('Invalid JSON column rejected by Stilmark\\Database identifier validation');
+        }
+        return $name;
+    }
+
     function table($table)
     {
         if (is_array($table)) {
             $this->tableAlias = key($table);
             $this->tableName = current($table);
+            $this->requireIdentifier($this->tableName, 'table name');
+            $this->requireIdentifier($this->tableAlias, 'table alias');
             $this->table = $this->tableName.' '.$this->tableAlias;
         } else {
+            $this->requireIdentifier($table, 'table name');
             $this->table = $this->tableName = $table;
         }
         return $this;
@@ -228,6 +322,7 @@ class Dba
 
     function subQuery($key = 'id', $query = '')
     {
+        $this->requireIdentifier($key, 'subquery column');
         $this->subQuery[$key] = $query;
         return $this;
     }
@@ -273,7 +368,8 @@ class Dba
                 unset($values[$column]);
                 continue;
             }
-            if (!in_array($value, ['NOW()','CURDATE()','INCREMENT()', 'DECREMENT()'])) {
+            $this->requireIdentifier($column, 'column name');
+            if (!in_array($value, self::MAGIC_VALUES, true) && !$value instanceof Expr) {
                if (!is_null($value)) {
                     $value = $this->sqli->val($value);
                 } else {
@@ -383,10 +479,16 @@ class Dba
                     $operator = strtoupper($end);
                 }
 
+                if (is_array($value) && isset($value['json_contains'])) {
+                    $this->requireJsonColumn($column);
+                } else {
+                    $this->requireIdentifier($column, 'column name');
+                }
+
                 if (!is_array($value)) {
 
                     if (in_array($operator, $this->operators)) {
-                        if (!is_null($value) && !preg_match('/^[a-z_]+\(.*\)$/i', $value)) {
+                        if (!is_null($value) && !$this->isTrustedExpression($value)) {
                             $value = $this->sqli->val($value);
                         }
                     } else {
@@ -402,7 +504,7 @@ class Dba
                 } elseif (isset($value['json_contains'])) {
                     // Handle JSON_CONTAINS operations
                     $jsonValue = $value['json_contains'];
-                    if (!preg_match('/^[a-z_]+\(.*\)$/i', $jsonValue)) {
+                    if (!$this->isTrustedExpression($jsonValue) && !$this->isJsonExpression($jsonValue)) {
                         $jsonValue = $this->sqli->val($jsonValue);
                     }
                     $filter[] = 'JSON_CONTAINS('.(!strpos($column, '.') ? ($this->tableAlias ?? $this->table).'.':'').$column.', '.$jsonValue.')';

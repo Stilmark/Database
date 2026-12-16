@@ -6,24 +6,35 @@ class Sqli
 {
     private array $result;
     private object $mysqli;
+    private ?string $error = null;
     public bool $debug;
 
     function __construct()
-	{        
+	{
         $this->debug = false;
         $this->result = [];
-        $this->mysqli = mysqli_connect(
-            $_ENV['DB_HOST'] ?? getenv('DB_HOST') ?: 'localhost',
-            $_ENV['DB_USERNAME'] ?? getenv('DB_USERNAME') ?: '',
-            $_ENV['DB_PASSWORD'] ?? getenv('DB_PASSWORD') ?: '',
-            $_ENV['DB_DATABASE'] ?? getenv('DB_DATABASE') ?: null
-        );
 
-        if ($this->mysqli->connect_error) {
-            die('Database error: ' . $this->mysqli->connect_error);
+        $host = $_ENV['DB_HOST'] ?? getenv('DB_HOST') ?: 'localhost';
+        $user = $_ENV['DB_USERNAME'] ?? getenv('DB_USERNAME') ?: '';
+        $pass = $_ENV['DB_PASSWORD'] ?? getenv('DB_PASSWORD') ?: '';
+        $name = $_ENV['DB_DATABASE'] ?? getenv('DB_DATABASE') ?: null;
+
+        $this->mysqli = mysqli_init();
+
+        $flags = 0;
+        if (filter_var($_ENV['DB_SSL'] ?? getenv('DB_SSL'), FILTER_VALIDATE_BOOLEAN)) {
+            $this->mysqli->ssl_set(null, null, null, null, null);
+            $flags = MYSQLI_CLIENT_SSL;
         }
 
-        $this->mysqli->set_charset('utf8');
+        $this->mysqli->real_connect($host, $user, $pass, $name, null, null, $flags);
+
+        if ($this->mysqli->connect_error) {
+            error_log('Stilmark\Database connection failed: ' . $this->mysqli->connect_error);
+            die('Database connection failed.');
+        }
+
+        $this->mysqli->set_charset(($_ENV['DB_CHARSET'] ?? getenv('DB_CHARSET')) ?: 'utf8mb4');
 	}
 
     public function __call($method, $args){
@@ -62,7 +73,19 @@ class Sqli
 
     private function query($sql)
     {
-        return $this->mysqli->query($sql);        
+        $result = $this->mysqli->query($sql);
+
+        if ($result === false) {
+            $this->error = $this->mysqli->error;
+            error_log('Stilmark\Database query failed: ' . $this->mysqli->error);
+        }
+
+        return $result;
+    }
+
+    function lastError()
+    {
+        return $this->error;
     }
 
     private function row($sql, $jsonFields = [])
@@ -98,6 +121,7 @@ class Sqli
 
     private function list($sql, $jsonFields = [])
     {
+        $this->result = [];
         if ($query = $this->query($sql)) {
             while ($row = $query->fetch_assoc()) {
                 $this->result[] = $this->decodeJsonFields($row, $jsonFields);
@@ -109,6 +133,7 @@ class Sqli
 
     private function listId($sql, $key = 'id', $jsonFields = [])
     {
+        $this->result = [];
         if (strpos($key, ' ')) {
             $keys = explode(' ', $key);
         }
@@ -124,6 +149,7 @@ class Sqli
 
     private function groupId($sql, $key = 'id', $jsonFields = [])
     {
+        $this->result = [];
         if ($query = $this->query($sql)) {
             while ($row = $query->fetch_assoc()) {
                 $this->result[$row[$key]][] = $this->decodeJsonFields($row, $jsonFields);
@@ -137,6 +163,7 @@ class Sqli
     {
         $this->debug($sql);
 
+        $this->result = [];
         if ($query = $this->query($sql)) {
             while ($row = $query->fetch_assoc()) {
                 $this->result[current($row)] = next($row);
@@ -166,6 +193,11 @@ class Sqli
 
     function val($value, $isString = false)
     {
+        // Trusted raw expressions are concatenated unescaped
+        if ($value instanceof Expr) {
+            return (string) $value;
+        }
+
         // Quote if not a number or a numeric string
         if ($isString || !$this->isDecimalNumber($value)) {
             $value = "'" .$this->mysqli->real_escape_string($value ?? ''). "'";
